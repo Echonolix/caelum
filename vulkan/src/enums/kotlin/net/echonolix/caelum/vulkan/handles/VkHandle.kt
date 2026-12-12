@@ -11,31 +11,39 @@ interface VkHandle<T : VkHandle<T>> : NEnum<T, Long> {
     override val value: Long
     val objectType: VkObjectType
 
+    /** Generated handles keep one field for both the generic NEnum view and the primitive JVM accessor. */
+    abstract class Stored<T : VkHandle<T>>(internal val bits: Long) : Impl<T>() {
+        final override val value: Long get() = bits
+    }
 
-    abstract class Impl<T : VkHandle<T>>(): VkHandle<T> {
+    abstract class Impl<T : VkHandle<T>> : VkHandle<T> {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is Impl<*>) return false
 
             if (objectType != other.objectType) return false
-            if (value != other.value) return false
+            if (nativeValue != other.nativeValue) return false
 
             return true
         }
 
         override fun hashCode(): Int {
             var result = objectType.hashCode()
-            result = 31 * result + value.hashCode()
+            result = 31 * result + nativeValue.hashCode()
             return result
         }
     }
 }
 
+/** Reads the 64-bit carrier without boxing generated handles. Other implementations keep their own getter. */
+val VkHandle<*>.nativeValue: Long
+    get() = if (this is VkHandle.Stored<*>) bits else value
+
 val NValue<out VkHandle<*>>.value: Long
     get() = reinterpret_cast<NInt64>(this).value
 
 fun <T : VkHandle<*>> NValue<T>.set(handle: T) {
-    reinterpret_cast<NInt64>(this).value = handle.value
+    reinterpret_cast<NInt64>(this).value = handle.nativeValue
 }
 
 operator fun NPointer<out VkHandle<*>>.get(index: Long): Long =
@@ -90,7 +98,7 @@ operator fun NArray<out VkHandle<*>>.set(index: UInt, value: Long): Unit =
 
 
 operator fun <T : VkHandle<*>> NPointer<T>.set(index: Long, value: T) {
-    reinterpret_cast<NInt64>(this)[index] = value.value
+    reinterpret_cast<NInt64>(this)[index] = value.nativeValue
 }
 
 operator fun <T : VkHandle<*>> NPointer<T>.set(index: Int, value: T): Unit =

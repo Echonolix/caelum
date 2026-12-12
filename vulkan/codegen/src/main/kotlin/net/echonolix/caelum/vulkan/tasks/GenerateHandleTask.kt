@@ -95,15 +95,10 @@ class GenerateHandleTask(ctx: CodegenContext) : CodegenTask<Unit>(ctx) {
         )
 
         val implType = TypeSpec.classBuilder("Impl")
-        implType.superclass(VulkanCodegen.vkHandleImplCName.parameterizedBy(thisCName))
+        implType.superclass(VulkanCodegen.vkStoredHandleCName.parameterizedBy(thisCName))
+        implType.addSuperclassConstructorParameter("value")
         implType.addModifiers(KModifier.PRIVATE)
         implType.addSuperinterface(thisCName)
-        implType.addProperty(
-            PropertySpec.builder("value", CBasicType.int64_t.ktApiTypeTypeName)
-                .addModifiers(KModifier.OVERRIDE)
-                .initializer(CodeBlock.of("value"))
-                .build()
-        )
         implType.primaryConstructor(
             FunSpec.constructorBuilder()
                 .addParameter("value", CBasicType.int64_t.ktApiTypeTypeName)
@@ -130,14 +125,14 @@ class GenerateHandleTask(ctx: CodegenContext) : CodegenTask<Unit>(ctx) {
                 .addModifiers(KModifier.OVERRIDE)
                 .addParameter("value", thisCName)
                 .returns(CBasicType.int64_t.ktApiTypeTypeName)
-                .addStatement("return value.value")
+                .addStatement("return value.%M", VulkanCodegen.handleNativeValueMember)
                 .build()
         )
         companion.addFunction(
             FunSpec.builder("toNativeData")
                 .addParameter("value", thisCName.copy(nullable = true))
                 .returns(CBasicType.int64_t.ktApiTypeTypeName)
-                .addStatement("return value?.value ?: 0L")
+                .addStatement("return value?.%M ?: 0L", VulkanCodegen.handleNativeValueMember)
                 .build()
         )
         interfaceType.addType(companion.build())
@@ -181,15 +176,10 @@ class GenerateHandleTask(ctx: CodegenContext) : CodegenTask<Unit>(ctx) {
 
 
         val implType = TypeSpec.classBuilder("Impl")
-        implType.superclass(VulkanCodegen.vkHandleImplCName.parameterizedBy(thisObjectHandleCName))
+        implType.superclass(VulkanCodegen.vkStoredHandleCName.parameterizedBy(thisObjectHandleCName))
+        implType.addSuperclassConstructorParameter("value")
         implType.addModifiers(KModifier.PRIVATE)
         implType.addSuperinterface(thisCName)
-        implType.addProperty(
-            PropertySpec.builder("value", CBasicType.int64_t.ktApiTypeTypeName)
-                .addModifiers(KModifier.OVERRIDE)
-                .initializer(CodeBlock.of("value"))
-                .build()
-        )
         if (parent != null) {
             implType.primaryConstructor(
                 FunSpec.constructorBuilder()
