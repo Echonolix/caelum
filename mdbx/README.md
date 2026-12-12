@@ -55,6 +55,16 @@ growth/shrink to zero to disable automatic resizing; libmdbx may round zero grow
 up when shrinking is enabled. Zero lower/current/page size requests the native minimum. Page size cannot change
 for an existing database. The upper bound remains `maxSizeBytes`.
 
+On Windows, a read transaction can also delay file growth when automatic
+shrinking is enabled. With the pinned 0.14.4 build and sticky threads, a
+snapshot whose used extent exceeds the lower bound holds shared access to
+the mapping. A resize, including implicit growth in a write, needs exclusive
+access. Avoid waiting for that writer inside the snapshot. Close the reader
+before joining the writer, including during error cleanup. Applications that
+require concurrent growth with long-lived snapshots can disable automatic
+shrinking and resize at a quiescent boundary. See the [Windows geometry
+checks](ACCEPTANCE.md#windows-snapshot-and-resize-ordering).
+
 `env.resize(sizeBytes)` changes only current file size, with all other geometry
 settings retained. It rejects active transactions and pending begins, keeps the
 maximum mapping bound fixed and serializes against begin/close. Shrinking below

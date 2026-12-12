@@ -20,16 +20,21 @@ class MdbxGeometryTest {
     private fun key(index: Int) = byteArrayOf(index.toByte())
     private fun size() = Files.size(directory.resolve("mdbx.dat"))
 
+    // With shrink enabled, Windows readers above the lower bound hold the remap lock.
+    // Fit the seed snapshot below it while still forcing the writer to extend the file.
+    private val concurrentGeometry = geometry.copy(minSizeBytes = 262144, initialSizeBytes = 262144)
+
     @Test fun growthAndShrinkPreserveActiveSnapshotsAndReopen() {
         var grown: Long
         var retained: Long
         var shrunk: Long
-        MdbxEnvironment.open(directory, maxSizeBytes = 16L shl 20, geometry = geometry).use { env ->
-            val initial = size()
+        MdbxEnvironment.open(directory, maxSizeBytes = 16L shl 20, geometry = concurrentGeometry).use { env ->
             env.begin().use { it.table().put(key(0), payload); it.commit() }
-            // Hold a snapshot while another platform thread grows the actual file.
-            env.begin(true).use { reader ->
-                Executors.newSingleThreadExecutor().use { writer ->
+            val initial = size()
+            // Keep the executor outside the snapshots so a failed wait releases the reader before joining.
+            Executors.newSingleThreadExecutor().use { writer ->
+                env.begin(true).use { reader ->
+                    assertTrue(reader.usage().usedBytes <= concurrentGeometry.minSizeBytes)
                     writer.submit {
                         env.begin().use { txn ->
                             val table = txn.table()
@@ -37,16 +42,14 @@ class MdbxGeometryTest {
                             txn.commit()
                         }
                     }.get(5, SECONDS)
+                    grown = size()
+                    assertTrue(grown > initial, "File did not grow: $initial -> $grown")
+                    assertTrue(grown <= 16L shl 20)
+                    assertContentEquals(payload, reader.table().get(key(0)))
+                    assertNull(reader.table().get(key(31)))
                 }
-                grown = size()
-                assertTrue(grown > initial, "File did not grow: $initial -> $grown")
-                assertTrue(grown <= 16L shl 20)
-                assertContentEquals(payload, reader.table().get(key(0)))
-                assertNull(reader.table().get(key(31)))
-            }
-            // This newer snapshot retains the full dataset while it is deleted.
-            env.begin(true).use { reader ->
-                Executors.newSingleThreadExecutor().use { writer ->
+                // This newer snapshot retains the full dataset while it is deleted.
+                env.begin(true).use { reader ->
                     writer.submit {
                         env.begin().use { txn ->
                             val table = txn.table()
@@ -55,10 +58,10 @@ class MdbxGeometryTest {
                             txn.commit()
                         }
                     }.get(5, SECONDS)
+                    retained = size()
+                    for (i in 0..31) assertContentEquals(payload, reader.table().get(key(i)))
+                    assertNull(reader.table().get(key(100)))
                 }
-                retained = size()
-                for (i in 0..31) assertContentEquals(payload, reader.table().get(key(i)))
-                assertNull(reader.table().get(key(100)))
             }
             // Advance the few MVCC generations required to reclaim old pages.
             repeat(4) {
@@ -70,13 +73,13 @@ class MdbxGeometryTest {
             shrunk = size()
             println("MDBX file bytes initial=$initial grown=$grown retainedByReader=$retained shrunk=$shrunk")
             assertTrue(shrunk < retained, "Quiescent resize did not shrink the file: $retained -> $shrunk")
-            assertTrue(shrunk >= geometry.minSizeBytes)
+            assertTrue(shrunk >= concurrentGeometry.minSizeBytes)
             env.begin(true).use { reader ->
                 for (i in 0..31) assertNull(reader.table().get(key(i)))
                 assertContentEquals(byteArrayOf(11), reader.table().get(key(100)))
             }
         }
-        MdbxEnvironment.open(directory, maxSizeBytes = 16L shl 20, geometry = geometry).use { env ->
+        MdbxEnvironment.open(directory, maxSizeBytes = 16L shl 20, geometry = concurrentGeometry).use { env ->
             assertTrue(size() <= shrunk)
             env.begin(true).use { reader ->
                 assertContentEquals(byteArrayOf(11), reader.table().get(key(100)))
@@ -86,11 +89,13 @@ class MdbxGeometryTest {
     }
 
     @Test fun automaticShrinkOfTemporaryTailPreservesConcurrentReader() {
-        MdbxEnvironment.open(directory, maxSizeBytes = 8L shl 20, geometry = geometry).use { env ->
+        MdbxEnvironment.open(directory, maxSizeBytes = 8L shl 20, geometry = concurrentGeometry).use { env ->
             env.begin().use { txn -> txn.table().put(key(0), payload); txn.commit() }
-            env.begin(true).use { reader ->
-                val expanded = Executors.newSingleThreadExecutor().use { writer ->
-                    writer.submit(Callable {
+            val initial = size()
+            Executors.newSingleThreadExecutor().use { writer ->
+                env.begin(true).use { reader ->
+                    assertTrue(reader.usage().usedBytes <= concurrentGeometry.minSizeBytes)
+                    val expanded = writer.submit(Callable {
                         env.begin().use { txn ->
                             val table = txn.table()
                             table.put(key(1), ByteArray(4 shl 20))
@@ -101,16 +106,50 @@ class MdbxGeometryTest {
                             expanded
                         }
                     }).get(5, SECONDS)
+                    assertTrue(expanded > initial, "Temporary tail did not grow: $initial -> $expanded")
+                    assertTrue(size() < expanded, "Temporary tail did not shrink on commit: $expanded -> ${size()}")
+                    assertContentEquals(payload, reader.table().get(key(0)))
+                    assertNull(reader.table().get(key(100)))
+                    println("MDBX automatic file bytes expanded=$expanded committed=${size()}")
                 }
-                assertTrue(size() < expanded, "Temporary tail did not shrink on commit: $expanded -> ${size()}")
-                assertContentEquals(payload, reader.table().get(key(0)))
-                assertNull(reader.table().get(key(100)))
-                println("MDBX automatic file bytes expanded=$expanded committed=${size()}")
             }
             env.begin(true).use { txn ->
                 assertContentEquals(payload, txn.table().get(key(0)))
                 assertContentEquals(byteArrayOf(7), txn.table().get(key(100)))
                 assertNull(txn.table().get(key(1)))
+            }
+        }
+    }
+
+    @Test fun growthCanFinishAfterClosingASnapshotAboveTheLowerBound() {
+        MdbxEnvironment.open(directory, maxSizeBytes = 8L shl 20, geometry = geometry).use { env ->
+            env.begin().use { txn -> txn.table().put(key(0), payload); txn.commit() }
+            val initial = size()
+            val large = ByteArray(2 shl 20) { it.toByte() }
+            Executors.newSingleThreadExecutor().use { writer ->
+                val write = env.begin(true).use { reader ->
+                    assertTrue(reader.usage().usedBytes > geometry.minSizeBytes)
+                    val started = CountDownLatch(1)
+                    val pending = writer.submit {
+                        env.begin().use { txn ->
+                            val table = txn.table()
+                            started.countDown()
+                            table.put(key(1), large)
+                            txn.commit()
+                        }
+                    }
+                    assertTrue(started.await(5, SECONDS))
+                    assertContentEquals(payload, reader.table().get(key(0)))
+                    assertNull(reader.table().get(key(1)))
+                    pending
+                }
+                // This write may need exclusive access to remap, so wait only after closing the snapshot.
+                write.get(5, SECONDS)
+            }
+            assertTrue(size() > initial)
+            env.begin(true).use { reader ->
+                assertContentEquals(payload, reader.table().get(key(0)))
+                assertContentEquals(large, reader.table().get(key(1)))
             }
         }
     }

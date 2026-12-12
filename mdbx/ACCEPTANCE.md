@@ -256,3 +256,40 @@ errors and event creation or closure errors. The `wait-failure`,
 `0xC0000420` and their distinct assertion. `MdbxTest`, `MdbxScanTest` and
 `MdbxUsageTest` passed 17 Windows JVM cases. Linux and macOS native code was
 cross-compiled from the original archive source. Their runtime remains untested.
+
+## Windows snapshot and resize ordering
+
+The Windows build of [libmdbx 0.14.4](https://github.com/Mithril-mine/libmdbx/blob/a032e40c1c06eaf695a163cfc32d4a01ffb8b26c/mdbx.c#L41527-L41539)
+acquires shared access for a sticky reader when automatic shrinking is
+enabled and the used extent exceeds the lower bound. The reader releases it
+in [txn_ro_reset](https://github.com/Mithril-mine/libmdbx/blob/a032e40c1c06eaf695a163cfc32d4a01ffb8b26c/mdbx.c#L41561-L41564).
+[Page allocation](https://github.com/Mithril-mine/libmdbx/blob/a032e40c1c06eaf695a163cfc32d4a01ffb8b26c/mdbx.c#L23295)
+can request [exclusive access](https://github.com/Mithril-mine/libmdbx/blob/a032e40c1c06eaf695a163cfc32d4a01ffb8b26c/mdbx.c#L20095-L20103)
+to grow the file.
+
+At `9ceddc25fcbd1031210d8bfd1f7f501079331c12` the old 64 KiB fixtures held a
+reader across a write that required growth. Both Windows tests exceeded
+35 s. The writer was in `mdbx_put`. The reader's five-second wait expired,
+then `ExecutorService.close` waited for that writer before closing the
+snapshot (Fornax runs `8f77f773-c6a9-4dfb-9006-23e34bc0b33e` and
+`3a83e95d-296d-4e01-be7e-c34fac7fa40e`).
+
+[MdbxGeometryTest](src/test/kotlin/net/echonolix/caelum/mdbx/MdbxGeometryTest.kt)
+now verifies the seed extent against a 256 KiB lower bound before waiting
+for concurrent growth. The original 64 KiB geometry has its own case that
+starts the writer with a snapshot above the lower bound and closes the
+snapshot before joining. In all three cases the reader scope ends before
+executor cleanup.
+
+GraalVM 25 on Windows x86-64, run `570f958c-2944-42d0-b2b4-1826d7d7775b`,
+all ten geometry tests passed. The file grew from 262,144 to 2,359,296 bytes
+with an active reader. Quiescent resize reduced it to 2,293,760 bytes and
+the committed records survived reopen. A separate temporary tail grew to
+4,456,448 bytes and shrank to 262,144 bytes on commit with the original
+snapshot intact. Linux and macOS runtime behavior was not retested.
+
+Negative control `3e9e7724-19bb-4794-a17d-638fdc23bc7b` restored the 64 KiB
+minimum and asserted that both readers exceeded it. Keeping the corrected
+cleanup order, exactly the two waits failed with `TimeoutException` at
+5.074 s and 5.035 s. The remaining eight cases passed and the worker exited
+without intervention. The change is confined to tests and documentation.
