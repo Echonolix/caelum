@@ -44,6 +44,9 @@ fun includeNativeModules() {
         "glfw-vulkan",
         "dxgi",
         "directx",
+        "xess",
+        "fsr",
+        "dlss",
         "assimp",
         "openal",
         "vma",
@@ -62,5 +65,8 @@ fun includeNativeModules() {
 }
 
 includeNativeModules()
+
+include(":upscaling-demos")
+project(":upscaling-demos").projectDir = file("demos/upscaling")
 
 rootProject.name = "caelum"

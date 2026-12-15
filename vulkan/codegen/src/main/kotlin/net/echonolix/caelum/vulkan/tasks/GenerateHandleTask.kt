@@ -224,6 +224,28 @@ class GenerateHandleTask(ctx: CodegenContext) : CodegenTask<Unit>(ctx) {
                     .build()
             )
             constructor.addParameter("handle", LONG)
+            if (containerType == ContainerType.Instance) {
+                val methodHandle = CaelumCodegenHelper.methodHandleCName
+                constructor.addParameter("instanceProcAddr", methodHandle)
+                constructor.addParameter("deviceProcAddr", methodHandle.copy(nullable = true))
+                funcContainerType.addProperty(
+                    PropertySpec.builder("deviceProcAddr", methodHandle.copy(nullable = true))
+                        .addModifiers(KModifier.INTERNAL)
+                        .initializer("deviceProcAddr")
+                        .build()
+                )
+                // Keep the public one-argument constructor for ordinary system-loader instances.
+                funcContainerType.addFunction(
+                    FunSpec.constructorBuilder()
+                        .addParameter("handle", LONG)
+                        .callThisConstructor(
+                            CodeBlock.of("handle"),
+                            CodeBlock.of("%T.vkGetInstanceProcAddr", VulkanCodegen.vkCName),
+                            CodeBlock.of("null"),
+                        )
+                        .build()
+                )
+            }
             funcContainerType.primaryConstructor(constructor.build())
 
             fun CType.Function.funcName() = tags.getOrNull<OriginalNameTag>()!!.name
@@ -238,11 +260,11 @@ class GenerateHandleTask(ctx: CodegenContext) : CodegenTask<Unit>(ctx) {
                 val fdMName = MemberName("${basePackageName}.functions", it.funcDescPropertyName())
                 when (funcName) {
                     "vkGetInstanceProcAddr" -> {
-                        property.initializer("%T.$funcName", VulkanCodegen.vkCName)
+                        property.initializer("instanceProcAddr")
                     }
                     "vkGetDeviceProcAddr" -> {
                         property.initializer(
-                            "instance.%M(%S, %M)",
+                            "instance.funcContainer.deviceProcAddr ?: instance.%M(%S, %M)",
                             ContainerType.Instance.getFuncMemberName,
                             it.funcName(),
                             fdMName

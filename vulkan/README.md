@@ -1,5 +1,11 @@
 # Vulkan handles
 
+Use `Vk` for the default Windows loader. For a loader or interposer owned by the application,
+`VkLoader.fromProcAddress(gipa, gdpa)` builds a separate dispatch tree. Use that same loader for
+enumerating globals and creating the instance. Omit `gdpa` to resolve it through the parent instance.
+Both native addresses are borrowed. Keep their library loaded through destruction of every child.
+[VkLoaderTest](src/test/kotlin/net/echonolix/caelum/vulkan/VkLoaderTest.kt) exercises two independent trees.
+
 The [generator](codegen/src/main/kotlin/net/echonolix/caelum/vulkan/tasks/GenerateHandleTask.kt) emits both a raw handle
 and a parent-aware object for each supported handle in the [registry](codegen/src/main/resources/vk.xml).
 Use the object factory only with a live native parent and handle. Constructing a device resolves functions through its

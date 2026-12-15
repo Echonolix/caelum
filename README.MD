@@ -26,6 +26,9 @@ Native runtime and portable release acceptance are pending.
 | [caelum-sdl3](sdl3/README.md) | Generated SDL 3 native bindings and runtime loader |
 | caelum-dxgi        | DXGI 1.0-1.6 bindings and shared Windows COM runtime   |
 | caelum-directx     | Direct3D 9 through current Direct3D 12 bindings        |
+| [caelum-xess](xess/README.md) | XeSS-SR on D3D12 and Vulkan, XeLL and XeSS-FG on D3D12 |
+| [caelum-fsr](fsr/README.md) | AMD FSR upscaling, frame generation and Anti-Lag, plus D3D12 Ray Regeneration |
+| [caelum-dlss](dlss/README.md) | NVIDIA DLSS SR, Ray Reconstruction, Reflex and DLSS-G via NGX and Streamline |
 | caelum-assimp      | Assimp asset import/export C API bindings              |
 | caelum-openal      | OpenAL 1.1 audio and device-context API bindings       |
 | caelum-vma         | VMA core/virtual bindings and compiled native implementation |
@@ -122,6 +125,14 @@ The group and version can be overridden with `-PcaelumGroup` and
 variables), then run `publish`.
 
 ## Demos
+
+The [upscaling demos](demos/upscaling/README.md) exercise Vulkan and Direct3D 12
+on Windows x64. Each can render the same moving scene with native resolution,
+bilinear scaling, XeSS, FSR or DLSS. Separate modes cover latency markers,
+visible frame interpolation and noisy ray-traced inputs. The vendor runtimes
+and the local NGX, Streamline and Anti-Lag bridges stay outside the JARs.
+Vulkan frame generation has known validation issues with
+[DLSS-G](dlss/streamline/README.md) and [FSR](fsr/README.md).
 
 See the [Caelum OpenGL lit teapot demo](opengl/README.md) for a runnable check
 that exercises `caelum-opengl` and `caelum-glfw` together.

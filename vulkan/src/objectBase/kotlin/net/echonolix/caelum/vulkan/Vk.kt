@@ -4,42 +4,74 @@ import net.echonolix.caelum.*
 import net.echonolix.caelum.vulkan.enums.VkResult
 import net.echonolix.caelum.vulkan.functions.*
 import net.echonolix.caelum.vulkan.handles.VkInstance
+import net.echonolix.caelum.vulkan.handles.VkHandle
+import net.echonolix.caelum.vulkan.handles.VkInstanceHandle
+import net.echonolix.caelum.vulkan.handles.VkInstanceFuncContainer
 import net.echonolix.caelum.vulkan.handles.value
+import java.lang.foreign.MemorySegment
 import net.echonolix.caelum.vulkan.structs.VkAllocationCallbacks
 import net.echonolix.caelum.vulkan.structs.VkExtensionProperties
 import net.echonolix.caelum.vulkan.structs.VkInstanceCreateInfo
 import net.echonolix.caelum.vulkan.structs.VkLayerProperties
 import java.lang.invoke.MethodHandle
 
-object Vk {
-    init {
-        System.loadLibrary("vulkan-1")
+private fun systemGipa(): MethodHandle {
+    System.loadLibrary("vulkan-1")
+    return APIHelper.downcallHandleOf(APIHelper.findSymbol("vkGetInstanceProcAddr"), _vkGetInstanceProcAddr_fd)!!
+}
+
+/** Default Windows loader. A custom [VkLoader] has no effect on this object. */
+object Vk : VkLoader(systemGipa(), null, APIHelper::findSymbol)
+
+/**
+ * A Vulkan dispatch tree rooted at one loader. All addresses are borrowed. Keep
+ * the library loaded until the last device and instance created here are destroyed.
+ */
+open class VkLoader internal constructor(
+    val vkGetInstanceProcAddr: MethodHandle,
+    private val deviceProcAddr: MethodHandle?,
+    symbol: (String) -> MemorySegment,
+) {
+    companion object {
+        /** Pass a device override only for loaders that expose an explicit device trampoline. */
+        @UnsafeAPI
+        fun fromProcAddress(instance: MemorySegment, device: MemorySegment? = null): VkLoader {
+            require(instance.isNative && instance.address() != 0L)
+            require(device == null || device.isNative && device.address() != 0L)
+            val gipa = APIHelper.downcallHandleOf(instance, _vkGetInstanceProcAddr_fd)!!
+            val gdpa = device?.let { APIHelper.downcallHandleOf(it, _vkGetDeviceProcAddr_fd)!! }
+            return VkLoader(gipa, gdpa) { name ->
+                val address = MemoryStack {
+                    gipa.invokeExact(0L, name.c_str()._address) as Long
+                }
+                check(address != 0L) { "Loader did not provide $name" }
+                MemorySegment.ofAddress(address)
+            }
+        }
     }
 
-    val vkGetInstanceProcAddr: MethodHandle =
-        APIHelper.downcallHandleOf(
-            APIHelper.findSymbol("vkGetInstanceProcAddr"),
-            _vkGetInstanceProcAddr_fd
-        )!!
+    private class Instance(value: Long, loader: VkLoader) : VkHandle.Stored<VkInstanceHandle>(value), VkInstance {
+        override val funcContainer = VkInstanceFuncContainer(value, loader.vkGetInstanceProcAddr, loader.deviceProcAddr)
+    }
 
     val vkCreateInstance: MethodHandle =
         APIHelper.downcallHandleOf(
-            APIHelper.findSymbol("vkCreateInstance"),
+            symbol("vkCreateInstance"),
             _vkCreateInstance_fd
         )!!
     val vkEnumerateInstanceExtensionProperties: MethodHandle =
         APIHelper.downcallHandleOf(
-            APIHelper.findSymbol("vkEnumerateInstanceExtensionProperties"),
+            symbol("vkEnumerateInstanceExtensionProperties"),
             _vkEnumerateInstanceExtensionProperties_fd
         )!!
     val vkEnumerateInstanceLayerProperties: MethodHandle =
         APIHelper.downcallHandleOf(
-            APIHelper.findSymbol("vkEnumerateInstanceLayerProperties"),
+            symbol("vkEnumerateInstanceLayerProperties"),
             _vkEnumerateInstanceLayerProperties_fd
         )!!
     val vkEnumerateInstanceVersion: MethodHandle =
         APIHelper.downcallHandleOf(
-            APIHelper.findSymbol("vkEnumerateInstanceVersion"),
+            symbol("vkEnumerateInstanceVersion"),
             _vkEnumerateInstanceVersion_fd
         )!!
 
@@ -55,7 +87,7 @@ object Vk {
                 NPointer.toNativeData(instanceV.ptr())
             ) as Int)
             when (result) {
-                VkResult.VK_SUCCESS -> Result.success(VkInstance.fromNativeData(instanceV.value))
+                VkResult.VK_SUCCESS -> Result.success(Instance(instanceV.value, this@VkLoader))
                 VkResult.VK_ERROR_OUT_OF_HOST_MEMORY,
                 VkResult.VK_ERROR_OUT_OF_DEVICE_MEMORY,
                 VkResult.VK_ERROR_INITIALIZATION_FAILED,
