@@ -1,5 +1,6 @@
 package net.echonolix.caelum.mdbx
 
+import net.echonolix.caelum.APIHelper.`_$OMNI_SEGMENT$_`
 import net.echonolix.caelum.NChar
 import net.echonolix.caelum.NPointer
 import net.echonolix.caelum.mdbx.functions.*
@@ -17,6 +18,7 @@ public class MdbxTransaction internal constructor(
 ) : AutoCloseable {
     private val owner = Thread.currentThread()
     private var finished = false
+    private val tables = HashMap<String?, MdbxTable>()
 
     internal fun ensureActive(write: Boolean = false) {
         check(Thread.currentThread() === owner) { "Transaction belongs to another thread" }
@@ -38,16 +40,18 @@ public class MdbxTransaction internal constructor(
         }
     }
 
-    /** Returns a transaction-scoped table; null denotes the unnamed table. */
+    /** Returns a transaction-scoped table; null denotes the unnamed table. A table stays open until the transaction
+     * ends, so asking for it again returns the same object without a native call. */
     public fun table(name: String? = null, create: Boolean = false): MdbxTable {
         ensureActive(create)
+        tables[name]?.let { return it }
         require(name == null || '\u0000' !in name) { "Table name contains NUL" }
         return Arena.ofConfined().use { arena ->
             val output = arena.allocate(ValueLayout.JAVA_INT)
             val nativeName = NPointer<NChar>(name?.let { arena.allocateFrom(it).address() } ?: 0)
             checkMdbx("mdbx_dbi_open", mdbx_dbi_open(handle, nativeName, if (create) MDBX_CREATE.toUInt() else 0u, NPointer(output.address())))
             MdbxTable(this, output.get(ValueLayout.JAVA_INT, 0).toUInt())
-        }
+        }.also { tables[name] = it }
     }
 
     /** Commits and consumes this handle, including on native commit failure. */
@@ -76,40 +80,35 @@ public class MdbxTransaction internal constructor(
     internal fun get(dbi: UInt, key: ByteArray, maxValueBytes: Int): ByteArray? {
         ensureActive()
         require(maxValueBytes >= 0)
-        return Arena.ofConfined().use { arena ->
-            val nativeKey = value(arena, key)
-            val data = arena.allocate(MDBX_val.layout)
-            val result = mdbx_get(handle, dbi, nativeKey, NPointer(data.address()))
+        return MdbxArguments.withKey(key) { nativeKey, data ->
+            val result = mdbx_get(handle, dbi, nativeKey, data)
             if (result == MDBX_NOTFOUND) return null
             checkMdbx("mdbx_get", result)
-            val pointer = NPointer<MDBX_val>(data.address())
-            val size = pointer.iov_len
+            val size = data.iov_len
             check(size in 0..maxValueBytes.toLong()) { "Value exceeds copy limit $maxValueBytes: $size" }
             // Copy before any update or txn termination can invalidate mmap data.
-            if (size == 0L) ByteArray(0) else MemorySegment.ofAddress(pointer.iov_base._address)
-                .reinterpret(size).toArray(ValueLayout.JAVA_BYTE)
+            copyValue(data)
         }
     }
 
     internal fun put(dbi: UInt, key: ByteArray, data: ByteArray, noOverwrite: Boolean) {
         ensureActive(write = true)
-        Arena.ofConfined().use { arena ->
-            val target = NPointer<MDBX_val>(arena.allocate(MDBX_val.layout).address())
+        MdbxArguments.withKey(key) { nativeKey, target ->
+            target.iov_base = NPointer<NChar>(0)
             target.iov_len = data.size.toLong()
             val flags = MDBX_RESERVE or if (noOverwrite) MDBX_NOOVERWRITE else 0
-            checkMdbx("mdbx_put", mdbx_put(handle, dbi, value(arena, key), target, flags.toUInt()))
+            checkMdbx("mdbx_put", mdbx_put(handle, dbi, nativeKey, target, flags.toUInt()))
             // These tables are ordinary, non-DUPSORT tables. Fill the entire reservation
             // before another update or transaction exit; never expose its borrowed address.
             // NOOVERWRITE failure returns the existing value: check before touching it.
-            if (data.isNotEmpty()) MemorySegment.ofAddress(target.iov_base._address)
-                .reinterpret(data.size.toLong()).copyFrom(MemorySegment.ofArray(data))
+            MemorySegment.copy(data, 0, `_$OMNI_SEGMENT$_`, ValueLayout.JAVA_BYTE, target.iov_base._address, data.size)
         }
     }
 
     internal fun delete(dbi: UInt, key: ByteArray): Boolean {
         ensureActive(write = true)
-        return Arena.ofConfined().use { arena ->
-            val result = mdbx_del(handle, dbi, value(arena, key), NPointer(0))
+        return MdbxArguments.withKey(key) { nativeKey, _ ->
+            val result = mdbx_del(handle, dbi, nativeKey, NPointer(0))
             if (result == MDBX_NOTFOUND) false else {
                 checkMdbx("mdbx_del", result)
                 true
@@ -160,8 +159,9 @@ public class MdbxTransaction internal constructor(
     private fun copyValue(value: NPointer<MDBX_val>): ByteArray {
         val size = value.iov_len
         check(size in 0..Int.MAX_VALUE.toLong()) { "Value too large for ByteArray: $size" }
-        return if (size == 0L) ByteArray(0) else MemorySegment.ofAddress(value.iov_base._address)
-            .reinterpret(size).toArray(ValueLayout.JAVA_BYTE)
+        return ByteArray(size.toInt()).also {
+            MemorySegment.copy(`_$OMNI_SEGMENT$_`, ValueLayout.JAVA_BYTE, value.iov_base._address, it, 0, it.size)
+        }
     }
 
     private fun value(arena: Arena, bytes: ByteArray): NPointer<MDBX_val> {
@@ -171,6 +171,34 @@ public class MdbxTransaction internal constructor(
         result.iov_base = NPointer<NChar>(storage.address())
         result.iov_len = bytes.size.toLong()
         return result
+    }
+}
+
+/** Native memory for the key and value arguments of one call. A thread keeps one, so a call allocates nothing.
+ * The native functions here never call back, so a call cannot start inside another. */
+private class MdbxArguments {
+    private val memory = Arena.ofAuto().allocate(KEY_OFFSET + KEY_BYTES, 8)
+
+    companion object {
+        private const val KEY_OFFSET = 32L
+        /** Longer keys take their own allocation. */
+        private const val KEY_BYTES = 480L
+        private val current = ThreadLocal.withInitial(::MdbxArguments)
+
+        /** The second argument is for a value. It holds whatever the last call left. */
+        inline fun <R> withKey(bytes: ByteArray, call: (NPointer<MDBX_val>, NPointer<MDBX_val>) -> R): R {
+            val start = current.get().memory.address()
+            val key = NPointer<MDBX_val>(start)
+            key.iov_len = bytes.size.toLong()
+            if (bytes.size > KEY_BYTES) Arena.ofConfined().use { arena ->
+                val storage = arena.allocate(bytes.size.toLong()).copyFrom(MemorySegment.ofArray(bytes))
+                key.iov_base = NPointer<NChar>(storage.address())
+                return call(key, NPointer(start + MDBX_val.layout.byteSize()))
+            }
+            key.iov_base = NPointer<NChar>(start + KEY_OFFSET)
+            MemorySegment.copy(bytes, 0, `_$OMNI_SEGMENT$_`, ValueLayout.JAVA_BYTE, start + KEY_OFFSET, bytes.size)
+            return call(key, NPointer(start + MDBX_val.layout.byteSize()))
+        }
     }
 }
 

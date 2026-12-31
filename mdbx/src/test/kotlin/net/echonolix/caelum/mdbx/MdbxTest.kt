@@ -104,6 +104,64 @@ class MdbxTest {
         }
     }
 
+    /** Each call reuses the memory of the one before it, up to a key length that this test crosses. */
+    @Test fun aKeyIsReadAtItsOwnLengthAfterLongerAndShorterOnes() {
+        val keys = listOf(480, 0, 481, 1, 1500, 479, 2).map { size -> ByteArray(size) { (it * 7).toByte() } }
+        MdbxEnvironment.open(directory).use { env ->
+            env.begin().use { txn ->
+                val table = txn.table()
+                for (key in keys) table.put(key, byteArrayOf(key.size.toByte(), 5))
+                for (key in keys.reversed() + keys) assertContentEquals(byteArrayOf(key.size.toByte(), 5), table.get(key))
+                for (key in keys) {
+                    assertTrue(table.delete(key))
+                    assertNull(table.get(key))
+                }
+                assertEquals(0, table.scanPrefix(byteArrayOf()).size)
+            }
+        }
+    }
+
+    @Test fun aTableStaysTheSameWithinItsTransaction() {
+        MdbxEnvironment.open(directory).use { env ->
+            env.begin().use { txn ->
+                assertFailsWith<MdbxException> { txn.table("named") }
+                val table = txn.table("named", create = true)
+                assertSame(table, txn.table("named"))
+                assertSame(table, txn.table("named", create = true))
+                assertNotSame(table, txn.table())
+                table.put(key, payload)
+                txn.commit()
+            }
+            env.begin().use { txn ->
+                assertContentEquals(payload, txn.table("named").get(key))
+                assertNull(txn.table().get(key))
+            }
+        }
+    }
+
+    @Test fun aCallAllocatesNoMoreThanTheValueItReturns() {
+        val bean = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+        val thread = Thread.currentThread().threadId()
+        MdbxEnvironment.open(directory).use { env ->
+            env.begin().use { txn ->
+                txn.table("named", create = true)
+                val value = ByteArray(16)
+                fun round(): Long {
+                    val before = bean.getThreadAllocatedBytes(thread)
+                    repeat(2000) {
+                        val table = txn.table("named")
+                        table.put(key, value)
+                        assertEquals(16, table.get(key)!!.size)
+                        table.delete(key)
+                    }
+                    return (bean.getThreadAllocatedBytes(thread) - before) / 2000
+                }
+                val least = (1..20).minOf { round() }
+                assertTrue(least <= 64, "$least bytes for each put, get and delete")
+            }
+        }
+    }
+
     @Test fun nativeErrorPreservesCodeAndTransactionCanContinue() {
         MdbxEnvironment.open(directory).use { env ->
             env.begin().use { txn ->
