@@ -38,6 +38,12 @@ calling native code. The default open uses durable libmdbx defaults. Geometry is
 bounded by `maxSizeBytes`, and does not implement an application quota, eviction,
 record formats, compression, world identifiers, or a writer queue.
 
+Each thread keeps a small block of native memory for the arguments of these calls. A
+`get` therefore allocates only the array it returns, and `put` and `delete` allocate
+nothing. Only keys longer than 480 bytes take a native allocation of their own.
+`table()` opens a name once per transaction and then returns the same object; after a
+failed call it asks the native library again, so a broken transaction is reported there.
+
 The ownership layer opens ordinary, non-DUPSORT tables. Writes use `MDBX_RESERVE`
 and fill the whole transaction-owned destination before any subsequent native update.
 This avoids allocating, clearing and copying a second native value buffer; no borrowed

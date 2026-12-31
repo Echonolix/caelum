@@ -244,6 +244,7 @@ class MdbxGeometryTest {
             try {
                 val putError = assertFailsWith<MdbxException> { table.put(key(1), ByteArray(2 shl 20)) }
                 assertEquals(-30792, putError.code)
+                assertEquals(-30782, assertFailsWith<MdbxException> { txn.table() }.code) // MDBX_BAD_TXN
                 val commitError = assertFailsWith<MdbxException> { txn.commit() }
                 assertEquals(-1, commitError.code) // Upstream MDBX_RESULT_TRUE: aborted broken txn.
                 assertFailsWith<IllegalStateException> { table.get(key(1)) }
