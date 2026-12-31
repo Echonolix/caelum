@@ -34,14 +34,15 @@ public class MdbxTransaction internal constructor(
             val used = arena.allocate(ValueLayout.JAVA_LONG)
             val file = arena.allocate(ValueLayout.JAVA_LONG)
             val page = arena.allocate(ValueLayout.JAVA_INT)
-            checkMdbx("caelum_mdbx_usage", caelum_mdbx_usage(handle,
+            checked("caelum_mdbx_usage", caelum_mdbx_usage(handle,
                 NPointer(used.address()), NPointer(file.address()), NPointer(page.address())))
             MdbxUsage(used.get(ValueLayout.JAVA_LONG, 0), file.get(ValueLayout.JAVA_LONG, 0), page.get(ValueLayout.JAVA_INT, 0))
         }
     }
 
-    /** Returns a transaction-scoped table; null denotes the unnamed table. A table stays open until the transaction
-     * ends, so asking for it again returns the same object without a native call. */
+    /** Returns a transaction-scoped table; null denotes the unnamed table. Asking for it again returns the same object
+     * without a native call. After a failed call the next request opens the table again, which reports a transaction
+     * that the failure has broken. */
     public fun table(name: String? = null, create: Boolean = false): MdbxTable {
         ensureActive(create)
         tables[name]?.let { return it }
@@ -49,7 +50,7 @@ public class MdbxTransaction internal constructor(
         return Arena.ofConfined().use { arena ->
             val output = arena.allocate(ValueLayout.JAVA_INT)
             val nativeName = NPointer<NChar>(name?.let { arena.allocateFrom(it).address() } ?: 0)
-            checkMdbx("mdbx_dbi_open", mdbx_dbi_open(handle, nativeName, if (create) MDBX_CREATE.toUInt() else 0u, NPointer(output.address())))
+            checked("mdbx_dbi_open", mdbx_dbi_open(handle, nativeName, if (create) MDBX_CREATE.toUInt() else 0u, NPointer(output.address())))
             MdbxTable(this, output.get(ValueLayout.JAVA_INT, 0).toUInt())
         }.also { tables[name] = it }
     }
@@ -77,13 +78,18 @@ public class MdbxTransaction internal constructor(
         checkMdbx(operation, code)
     }
 
+    private fun checked(operation: String, code: Int) {
+        if (code != 0) tables.clear()
+        checkMdbx(operation, code)
+    }
+
     internal fun get(dbi: UInt, key: ByteArray, maxValueBytes: Int): ByteArray? {
         ensureActive()
         require(maxValueBytes >= 0)
         return MdbxArguments.withKey(key) { nativeKey, data ->
             val result = mdbx_get(handle, dbi, nativeKey, data)
             if (result == MDBX_NOTFOUND) return null
-            checkMdbx("mdbx_get", result)
+            checked("mdbx_get", result)
             val size = data.iov_len
             check(size in 0..maxValueBytes.toLong()) { "Value exceeds copy limit $maxValueBytes: $size" }
             // Copy before any update or txn termination can invalidate mmap data.
@@ -97,7 +103,7 @@ public class MdbxTransaction internal constructor(
             target.iov_base = NPointer<NChar>(0)
             target.iov_len = data.size.toLong()
             val flags = MDBX_RESERVE or if (noOverwrite) MDBX_NOOVERWRITE else 0
-            checkMdbx("mdbx_put", mdbx_put(handle, dbi, nativeKey, target, flags.toUInt()))
+            checked("mdbx_put", mdbx_put(handle, dbi, nativeKey, target, flags.toUInt()))
             // These tables are ordinary, non-DUPSORT tables. Fill the entire reservation
             // before another update or transaction exit; never expose its borrowed address.
             // NOOVERWRITE failure returns the existing value: check before touching it.
@@ -110,7 +116,7 @@ public class MdbxTransaction internal constructor(
         return MdbxArguments.withKey(key) { nativeKey, _ ->
             val result = mdbx_del(handle, dbi, nativeKey, NPointer(0))
             if (result == MDBX_NOTFOUND) false else {
-                checkMdbx("mdbx_del", result)
+                checked("mdbx_del", result)
                 true
             }
         }
@@ -127,7 +133,7 @@ public class MdbxTransaction internal constructor(
         }
         return Arena.ofConfined().use { arena ->
             val output = arena.allocate(ValueLayout.ADDRESS)
-            checkMdbx("mdbx_cursor_open", mdbx_cursor_open(handle, dbi, NPointer(output.address())))
+            checked("mdbx_cursor_open", mdbx_cursor_open(handle, dbi, NPointer(output.address())))
             val cursor = NPointer<MDBX_cursor>(output.get(ValueLayout.ADDRESS, 0).address())
             try {
                 val key = value(arena, after ?: prefix)
@@ -138,7 +144,7 @@ public class MdbxTransaction internal constructor(
                 while (entries.size < limit) {
                     val code = mdbx_cursor_get(cursor, key, data, operation)
                     if (code == MDBX_NOTFOUND) break
-                    checkMdbx("mdbx_cursor_get", code)
+                    checked("mdbx_cursor_get", code)
                     operation = MDBX_NEXT
                     check(key.iov_len in 0..maxKeyBytes.toLong()) { "Key exceeds copy limit $maxKeyBytes: ${key.iov_len}" }
                     check(key.iov_len <= maxTotalBytes - copiedBytes) { "Scan exceeds total copy limit $maxTotalBytes" }
