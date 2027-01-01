@@ -87,6 +87,34 @@ class MdbxTest {
         }
     }
 
+    @Test fun aValueKeepsEveryByteAcrossTheEndsOfItsCopies() {
+        val sizes = listOf(0, 1, MAX_COPY_BYTES - 1, MAX_COPY_BYTES, MAX_COPY_BYTES + 1, 2 * MAX_COPY_BYTES, 9_177_036)
+        for (size in sizes) {
+            var end = 0
+            forEachCopyChunk(size) { start, bytes ->
+                assertEquals(end, start)
+                assertTrue(bytes in 1..MAX_COPY_BYTES)
+                end = start + bytes
+            }
+            assertEquals(size, end)
+        }
+        // The period of the content is no divisor of the copy size, so a copy that lands elsewhere shows.
+        fun value(size: Int) = ByteArray(size) { (it % 251).toByte() }
+        MdbxEnvironment.open(directory).use { env ->
+            env.begin().use { txn ->
+                for (size in sizes) txn.table().put(byteArrayOf(sizes.indexOf(size).toByte()), value(size))
+                txn.commit()
+            }
+            env.begin(readOnly = true).use { txn ->
+                for (size in sizes) {
+                    val at = byteArrayOf(sizes.indexOf(size).toByte())
+                    assertContentEquals(value(size), txn.table().get(at))
+                    assertContentEquals(value(size), txn.table().scanPrefix(at).single().value)
+                }
+            }
+        }
+    }
+
     @Test fun missingEmptyValuesAndDeleteAreDistinct() {
         MdbxEnvironment.open(directory).use { env ->
             env.begin().use { txn ->

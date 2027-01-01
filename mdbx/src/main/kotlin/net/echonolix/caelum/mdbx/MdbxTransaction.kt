@@ -107,7 +107,9 @@ public class MdbxTransaction internal constructor(
             // These tables are ordinary, non-DUPSORT tables. Fill the entire reservation
             // before another update or transaction exit; never expose its borrowed address.
             // NOOVERWRITE failure returns the existing value: check before touching it.
-            MemorySegment.copy(data, 0, `_$OMNI_SEGMENT$_`, ValueLayout.JAVA_BYTE, target.iov_base._address, data.size)
+            forEachCopyChunk(data.size) { start, bytes ->
+                MemorySegment.copy(data, start, `_$OMNI_SEGMENT$_`, ValueLayout.JAVA_BYTE, target.iov_base._address + start, bytes)
+            }
         }
     }
 
@@ -166,7 +168,9 @@ public class MdbxTransaction internal constructor(
         val size = value.iov_len
         check(size in 0..Int.MAX_VALUE.toLong()) { "Value too large for ByteArray: $size" }
         return ByteArray(size.toInt()).also {
-            MemorySegment.copy(`_$OMNI_SEGMENT$_`, ValueLayout.JAVA_BYTE, value.iov_base._address, it, 0, it.size)
+            forEachCopyChunk(it.size) { start, bytes ->
+                MemorySegment.copy(`_$OMNI_SEGMENT$_`, ValueLayout.JAVA_BYTE, value.iov_base._address + start, it, start, bytes)
+            }
         }
     }
 
@@ -177,6 +181,19 @@ public class MdbxTransaction internal constructor(
         result.iov_base = NPointer<NChar>(storage.address())
         result.iov_len = bytes.size.toLong()
         return result
+    }
+}
+
+/** A compiled copy of an array reaches no safepoint before its end, and every thread of the process waits for it there.
+ * [copy] takes at most this many bytes at a time, so that the loop around it lets a safepoint in. */
+internal const val MAX_COPY_BYTES = 256 * 1024
+
+internal inline fun forEachCopyChunk(size: Int, copy: (start: Int, bytes: Int) -> Unit) {
+    var start = 0
+    while (start < size) {
+        val bytes = minOf(size - start, MAX_COPY_BYTES)
+        copy(start, bytes)
+        start += bytes
     }
 }
 
